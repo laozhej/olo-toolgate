@@ -19,7 +19,25 @@ use tokio::sync::{oneshot, watch};
 const IDS_PER_WORKER: usize = 1024;
 const SECCOMP: &str = include_str!("../packaging/worker-seccomp.json");
 
-#[derive(Debug, Clone, Deserialize)]
+// Leave half the cgroup budget for VM metadata, code, stacks and native buffers.
+// The cgroup, rather than this heap setting, bounds total process memory.
+fn jvm_options(memory: u64) -> Vec<String> {
+    let mut args = strings(&[
+        "-XX:+UseSerialGC",
+        "-XX:ActiveProcessorCount=1",
+        "-XX:+ExitOnOutOfMemoryError",
+        "-XX:-UsePerfData",
+        "-XX:+DisableAttachMechanism",
+        "-XX:ReservedCodeCacheSize=16m",
+        "-XX:MaxMetaspaceSize=32m",
+        "-Xss256k",
+        "-Djava.io.tmpdir=/tmp",
+    ]);
+    args.push(format!("-Xmx{}m", (memory / (2 * 1024 * 1024)).max(1)));
+    args
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     pub podman_path: PathBuf,
@@ -27,6 +45,8 @@ pub struct Config {
     pub cgroup_parent: String,
     /// Already prepared, fully qualified name@sha256:digest, never a tag.
     pub python_image: String,
+    /// Optional independently pinned Java 21 worker. Absence disables JVM admission.
+    pub jvm_image: Option<String>,
     /// Trusted broker image, independently pinned and prepared locally.
     pub broker_image: String,
     pub io_device: String,
@@ -51,7 +71,10 @@ impl Config {
         for (field, image) in [
             ("pythonImage", &self.python_image),
             ("brokerImage", &self.broker_image),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.jvm_image.as_ref().map(|image| ("jvmImage", image)))
+        {
             let (name, digest) = image
                 .split_once('@')
                 .ok_or_else(|| format!("immutable {field} required"))?;
@@ -83,6 +106,13 @@ impl Config {
     pub fn digest(&self) -> &str {
         self.python_image.split_once('@').expect("validated").1
     }
+    fn image(&self, runtime: &str) -> Option<&str> {
+        match runtime {
+            "python" => Some(&self.python_image),
+            "jvm" => self.jvm_image.as_deref(),
+            _ => None,
+        }
+    }
 }
 fn sha256(s: &str) -> bool {
     s.strip_prefix("sha256:").is_some_and(|h| {
@@ -108,19 +138,15 @@ struct Record {
         skip_serializing_if = "Option::is_none"
     )]
     invocation_id: Option<String>,
-    // Absent only for recovery of journals written before paired brokers.
-    #[serde(
-        default,
-        rename = "brokerName",
-        skip_serializing_if = "Option::is_none"
-    )]
-    broker_name: Option<String>,
+    #[serde(rename = "brokerName")]
+    broker_name: String,
 }
 pub struct Sandbox {
     config: Config,
     directory: PathBuf,
     policy: PathBuf,
     prefix: String,
+    host_binding: String,
     capacity: usize,
     active: Mutex<HashMap<String, Active>>,
     slots: Mutex<Vec<bool>>,
@@ -155,6 +181,7 @@ impl Sandbox {
             directory,
             policy,
             prefix,
+            host_binding: host.into(),
             capacity,
             active: Mutex::new(HashMap::new()),
             slots: Mutex::new(vec![false; capacity]),
@@ -166,7 +193,11 @@ impl Sandbox {
         self.ready.load(Ordering::SeqCst) && !self.poisoned.load(Ordering::SeqCst)
     }
     pub fn accepts(&self, runtime: &str, digest: Option<&str>) -> bool {
-        self.available() && runtime == "python" && digest == Some(self.config.digest())
+        self.available()
+            && self
+                .config
+                .image(runtime)
+                .is_some_and(|image| digest == image.split_once('@').map(|(_, digest)| digest))
     }
     fn command(&self) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(&self.config.podman_path);
@@ -262,10 +293,7 @@ impl Sandbox {
         // Always attempt both removals; retain the durable pair until both
         // absences are proven. An engine error never releases the identity slot.
         let worker = self.remove_container(&record.name).await;
-        let broker = match &record.broker_name {
-            Some(name) => self.remove_container(name).await,
-            None => Ok(()),
-        };
+        let broker = self.remove_container(&record.broker_name).await;
         worker?;
         broker?;
         if self.poisoned.load(Ordering::SeqCst) {
@@ -281,7 +309,7 @@ impl Sandbox {
         }
         sync(&self.directory)
     }
-    async fn qualify_service(&self) -> Result<(), String> {
+    async fn qualify_service(&self) -> Result<String, String> {
         let unit = self
             .config
             .cgroup_parent
@@ -315,14 +343,42 @@ impl Sandbox {
         if !output.status.success() || output.stdout.len() > 16384 || output.stderr.len() > 4096 {
             return Err("managed service properties unavailable".into());
         }
-        validate_service_properties(&output.stdout, &self.config.cgroup_parent)
+        validate_service_properties(&output.stdout, &self.config.cgroup_parent)?;
+        String::from_utf8(output.stdout).map_err(|_| "invalid service property encoding".into())
+    }
+    fn recovery_records(&self) -> Result<Vec<Record>, String> {
+        let mut records = Vec::new();
+        for entry in std::fs::read_dir(&self.directory).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.file_name().and_then(|p| p.to_str()) == Some("seccomp.json") {
+                continue;
+            }
+            let record: Record =
+                serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
+                    .map_err(|_| "corrupt sandbox journal")?;
+            if record.broker_name != format!("{}-broker", record.name)
+                || record.slot >= self.capacity
+                || !record.name.starts_with(&self.prefix)
+                || record.name.len() != self.prefix.len() + 32
+                || !record.name[self.prefix.len()..]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+                || path.file_name().and_then(|p| p.to_str())
+                    != Some(&format!("{}.json", record.name))
+            {
+                return Err("foreign or corrupt sandbox journal".into());
+            }
+            records.push(record);
+        }
+        Ok(records)
     }
     pub async fn qualify(self: &Arc<Self>) -> Result<(), String> {
         self.ready.store(false, Ordering::SeqCst);
         if self.poisoned.load(Ordering::SeqCst) {
             return Err("sandbox pool requires restart recovery".into());
         }
-        self.qualify_service().await?;
+        let records = self.recovery_records()?;
+        let service_properties = self.qualify_service().await?;
         let own = std::fs::read_to_string("/proc/self/cgroup")
             .map_err(|_| "service cgroup unavailable")?;
         if !own.lines().any(|line| {
@@ -379,110 +435,159 @@ impl Sandbox {
                 return Err("insufficient subordinate identities for sandbox capacity".into());
             }
         }
-        for entry in std::fs::read_dir(&self.directory).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path.file_name().and_then(|p| p.to_str()) == Some("seccomp.json") {
-                continue;
-            }
-            let record: Record =
-                serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
-                    .map_err(|_| "corrupt sandbox journal")?;
-            if record
-                .broker_name
-                .as_ref()
-                .is_some_and(|n| n != &format!("{}-broker", record.name))
-                || record.slot >= self.capacity
-                || !record.name.starts_with(&self.prefix)
-                || record.name.len() != self.prefix.len() + 32
-                || !record.name[self.prefix.len()..]
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit())
-                || path.file_name().and_then(|p| p.to_str())
-                    != Some(&format!("{}.json", record.name))
-            {
-                return Err("foreign or corrupt sandbox journal".into());
-            }
+        for record in records {
             self.cleanup(&record).await?;
         }
-        let image: Value = serde_json::from_slice(
-            &self
-                .cli(&strings(&["image", "inspect", &self.config.python_image]))
-                .await?,
-        )
-        .map_err(|e| e.to_string())?;
-        if !image[0]["RepoDigests"].as_array().is_some_and(|ds| {
-            ds.iter()
-                .any(|d| d.as_str() == Some(&self.config.python_image))
-        }) {
-            return Err("prepared image digest missing".into());
-        }
-        let broker_image: Value = serde_json::from_slice(
-            &self
-                .cli(&strings(&["image", "inspect", &self.config.broker_image]))
-                .await?,
-        )
-        .map_err(|_| "broker image metadata invalid")?;
-        let expected = self
-            .config
-            .broker_image
-            .split_once('@')
-            .expect("validated")
-            .1;
-        if broker_image[0]["Digest"].as_str() != Some(expected)
-            && !broker_image[0]["RepoDigests"].as_array().is_some_and(|ds| {
-                ds.iter()
-                    .any(|d| d.as_str() == Some(&self.config.broker_image))
-            })
-        {
-            return Err("prepared broker image digest missing".into());
-        }
-        let name = format!("{}{}", self.prefix, crate::random_hex(16));
-        let broker_name = format!("{name}-broker");
-        let record = Record {
-            name: name.clone(),
-            slot: 0,
-            invocation_id: None,
-            broker_name: Some(broker_name.clone()),
-        };
-        self.journal(&record)?;
-        let mut probes = Vec::new();
-        let result = async {
-            let mut args = self.create_args(&name, 0, 128 * 1024 * 1024, 30_000);
-            args.extend(strings(&["-I", "-c", PROBE]));
-            self.cli(&args).await?;
-            let (worker_process, worker) = self
-                .live_probe(&name)
-                .await
-                .map_err(|error| format!("worker isolation {error}"))?;
-            probes.push(worker_process);
-            validate_probe(&worker, &self.config)?;
-            let mut args = self.broker_args(&broker_name, 0, 30_000);
-            *args.last_mut().expect("broker mode") = "--isolation-probe".into();
-            self.cli(&args).await?;
-            let (broker_process, broker) = self
-                .live_probe(&broker_name)
-                .await
-                .map_err(|error| format!("broker isolation {error}"))?;
-            probes.push(broker_process);
-            validate_probe(&broker, &self.config)?;
-            validate_pair(
-                &worker,
-                &broker,
-                &isolation_identity(Path::new("/proc/self"))?,
-            )?;
-            Ok::<(), String>(())
-        }
-        .await;
-        let cleanup = self.cleanup_probes(&record, probes).await;
-        if let Err(error) = result {
-            return Err(match cleanup {
+        let mut witnesses = Vec::new();
+        for runtime in ["python", "jvm"] {
+            let Some(worker_image) = self.config.image(runtime) else {
+                continue;
+            };
+            let image: Value = serde_json::from_slice(
+                &self
+                    .cli(&strings(&["image", "inspect", worker_image]))
+                    .await?,
+            )
+            .map_err(|e| e.to_string())?;
+            if image[0]["Digest"].as_str() != worker_image.split_once('@').map(|(_, digest)| digest)
+                && !image[0]["RepoDigests"]
+                    .as_array()
+                    .is_some_and(|ds| ds.iter().any(|d| d.as_str() == Some(worker_image)))
+            {
+                return Err("prepared image digest missing".into());
+            }
+            let broker_image: Value = serde_json::from_slice(
+                &self
+                    .cli(&strings(&["image", "inspect", &self.config.broker_image]))
+                    .await?,
+            )
+            .map_err(|_| "broker image metadata invalid")?;
+            let expected = self
+                .config
+                .broker_image
+                .split_once('@')
+                .expect("validated")
+                .1;
+            if broker_image[0]["Digest"].as_str() != Some(expected)
+                && !broker_image[0]["RepoDigests"].as_array().is_some_and(|ds| {
+                    ds.iter()
+                        .any(|d| d.as_str() == Some(&self.config.broker_image))
+                })
+            {
+                return Err("prepared broker image digest missing".into());
+            }
+            let name = format!("{}{}", self.prefix, crate::random_hex(16));
+            let broker_name = format!("{name}-broker");
+            let record = Record {
+                name: name.clone(),
+                slot: 0,
+                invocation_id: None,
+                broker_name: broker_name.clone(),
+            };
+            self.journal(&record)?;
+            let mut probes = Vec::new();
+            let result = async {
+                let mut args = self.worker_args(runtime, &name, 0, 128 * 1024 * 1024, 30_000)?;
+                if runtime == "jvm" {
+                    args.extend(jvm_options(128 * 1024 * 1024));
+                    args.extend(strings(&[
+                        "-cp",
+                        "/opt/toolgate/qualification.jar",
+                        "ToolGateJvmProbe",
+                    ]));
+                } else {
+                    args.extend(strings(&["-I", "-c", PROBE]));
+                }
+                self.cli(&args).await?;
+                let (worker_process, worker) = self
+                    .live_probe(&name)
+                    .await
+                    .map_err(|error| format!("worker isolation {error}"))?;
+                probes.push(worker_process);
+                validate_probe(&worker, &self.config)?;
+                let mut args = self.broker_args(&broker_name, 0, 30_000);
+                *args.last_mut().expect("broker mode") = "--isolation-probe".into();
+                self.cli(&args).await?;
+                let (broker_process, broker) = self
+                    .live_probe(&broker_name)
+                    .await
+                    .map_err(|error| format!("broker isolation {error}"))?;
+                probes.push(broker_process);
+                validate_probe(&broker, &self.config)?;
+                validate_pair(
+                    &worker,
+                    &broker,
+                    &isolation_identity(Path::new("/proc/self"))?,
+                )?;
+                Ok::<Value, String>(json!({"runtimeId": runtime, "workerImage": worker_image,
+                    "brokerImage": self.config.broker_image, "worker": worker, "broker": broker,
+                    "pairedCleanupConfirmed": true}))
+            }
+            .await;
+            let cleanup = self.cleanup_probes(&record, probes).await;
+            let witness = result.map_err(|error| match &cleanup {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; probe cleanup failed: {cleanup}"),
-            });
+            })?;
+            cleanup?;
+            witnesses.push(witness);
         }
-        cleanup?;
+        self.retain_qualification(service_properties, witnesses)?;
         self.ready.store(true, Ordering::SeqCst);
         Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn retain_qualification(&self, _service: String, _witnesses: Vec<Value>) -> Result<(), String> {
+        Err("Linux qualification evidence is required".into())
+    }
+    #[cfg(target_os = "linux")]
+    fn retain_qualification(&self, service: String, witnesses: Vec<Value>) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let directory = self
+            .directory
+            .parent()
+            .ok_or("work directory unavailable")?
+            .join("qualifications");
+        if directory.is_symlink() {
+            return Err("unsafe qualification evidence directory".into());
+        }
+        std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let stat = std::fs::read_to_string("/proc/self/stat").map_err(|e| e.to_string())?;
+        let ticks = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+            .ok_or("supervisor start identity unavailable")?;
+        let executable = std::fs::read("/proc/self/exe").map_err(|e| e.to_string())?;
+        let report = json!({"schemaVersion": 1, "tier": "OCI_SANDBOX", "qualified": true,
+            "hostBinding": self.host_binding, "completedAtUnixMs": crate::now_ms(),
+            "configuration": self.config, "maxConcurrent": self.capacity,
+            "serviceProperties": service, "supervisor": isolation_identity(Path::new("/proc/self"))?,
+            "supervisorStartTicks": ticks, "binarySha256": toolgate_cli::canonical::sha256_tagged(&executable),
+            "runtimes": witnesses,
+            "scope": "live local deployment probes and confirmed paired cleanup; no grants or effect authority"});
+        let name = format!(
+            "qualification-{}-{}",
+            std::process::id(),
+            crate::random_hex(16)
+        );
+        let temporary = directory.join(format!(".{name}.tmp"));
+        let target = directory.join(format!("{name}.json"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|e| e.to_string())?;
+        file.write_all(&serde_json::to_vec(&report).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        std::fs::rename(temporary, target).map_err(|e| e.to_string())?;
+        std::fs::File::open(directory)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| e.to_string())
     }
     async fn cleanup_probes(
         &self,
@@ -598,10 +703,34 @@ impl Sandbox {
         args.push("--invocation-broker".into());
         args
     }
+    fn worker_args(
+        &self,
+        runtime: &str,
+        name: &str,
+        slot: usize,
+        memory: u64,
+        remaining_ms: u64,
+    ) -> Result<Vec<String>, String> {
+        let image = self
+            .config
+            .image(runtime)
+            .ok_or("sandbox runtime unavailable")?;
+        let mut args = self.create_args(name, slot, memory, remaining_ms);
+        if runtime == "jvm" {
+            for arg in &mut args {
+                if arg == "--entrypoint=/usr/local/bin/python3" {
+                    *arg = "--entrypoint=/opt/java/openjdk/bin/java".into();
+                }
+            }
+        }
+        *args.last_mut().expect("worker image") = image.into();
+        Ok(args)
+    }
     #[allow(clippy::too_many_arguments)]
     pub async fn run(
         self: &Arc<Self>,
         id: &str,
+        runtime: &str,
         artifact: &Path,
         input: &ToolInput,
         memory: u64,
@@ -614,6 +743,9 @@ impl Sandbox {
         }
         if !self.available() {
             return Ran::Crashed("sandbox pool unavailable".into());
+        }
+        if self.config.image(runtime).is_none() {
+            return Ran::Crashed("sandbox runtime unavailable".into());
         }
         if broker.require_isolated_broker().is_err() || broker.broker_policy().is_err() {
             return Ran::Crashed("isolated broker admission refused".into());
@@ -647,6 +779,7 @@ impl Sandbox {
         let pool = self.clone();
         let id = id.to_string();
         let artifact = artifact.to_path_buf();
+        let runtime = runtime.to_string();
         let input = input.clone();
         tokio::spawn(async move {
             let name = format!("{}{}", pool.prefix, crate::random_hex(16));
@@ -656,7 +789,7 @@ impl Sandbox {
                 name: name.clone(),
                 slot,
                 invocation_id: Some(id.clone()),
-                broker_name: Some(broker_name.clone()),
+                broker_name: broker_name.clone(),
             };
             if pool.journal(&record).is_ok() {
                 // Neither executable receives authority until the entire pair
@@ -712,18 +845,28 @@ impl Sandbox {
                     if *cancelled.borrow() {
                         return Err("invocation cancelled".into());
                     }
-                    let mut args = pool.create_args(&name, slot, memory, remaining);
-                    args.extend(strings(&["-I", "/opt/toolgate.pyz"]));
+                    let mut args = pool.worker_args(&runtime, &name, slot, memory, remaining)?;
+                    let target = if runtime == "jvm" {
+                        args.extend(jvm_options(memory));
+                        args.extend(strings(&["-cp", "/opt/toolgate.jar", &input.entry_point]));
+                        "/opt/toolgate.jar"
+                    } else {
+                        args.extend(strings(&["-I", "/opt/toolgate.pyz"]));
+                        "/opt/toolgate.pyz"
+                    };
                     pool.cli(&args).await?;
                     pool.cli(&strings(&[
                         "cp",
                         &artifact.to_string_lossy(),
-                        &format!("{name}:/opt/toolgate.pyz"),
+                        &format!("{name}:{target}"),
                     ]))
                     .await?;
                     Ok::<(), String>(())
                 }
                 .await;
+                if let Err(error) = &setup {
+                    ran = Ran::Crashed(format!("sandbox setup refused: {error}"));
+                }
                 if setup.is_ok() && !*cancelled.borrow() {
                     let connection = connection.as_ref().expect("broker readiness");
                     let mut failed = connection.failed();
@@ -1022,6 +1165,21 @@ fn validate_probe(v: &Value, c: &Config) -> Result<(), String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_journals_require_both_current_container_identities() {
+        for raw in [
+            r#"{"name":"worker","slot":0}"#,
+            r#"{"name":"worker","slot":0,"brokerName":null}"#,
+            r#"{"name":"worker","slot":0,"brokerName":"worker-broker","obsolete":true}"#,
+        ] {
+            assert!(serde_json::from_str::<Record>(raw).is_err());
+        }
+        let current: Record =
+            serde_json::from_str(r#"{"name":"worker","slot":0,"brokerName":"worker-broker"}"#)
+                .unwrap();
+        assert_eq!(current.broker_name, "worker-broker");
+        assert!(serde_json::from_str::<Record>(&serde_json::to_string(&current).unwrap()).is_ok());
+    }
     #[tokio::test]
     async fn deadline_expiry_does_not_poll_the_worker() {
         let result = supervise_until_deadline(crate::now_ms(), async {
@@ -1085,12 +1243,37 @@ mod tests {
         Config {
             podman_path: "/usr/bin/podman".into(),
             cgroup_parent: "/system.slice/toolgate.service".into(),
+            jvm_image: None,
             python_image: format!("docker.io/library/python@sha256:{}", "a".repeat(64)),
             broker_image: format!("localhost/toolgate-broker@sha256:{}", "b".repeat(64)),
             io_device: "8:0".into(),
             io_bytes_per_second: 64 * 1024 * 1024,
             scratch_bytes: 8 * 1024 * 1024,
         }
+    }
+    #[tokio::test]
+    async fn unsupported_journals_refuse_before_service_checks_or_any_cleanup() {
+        let root =
+            std::env::temp_dir().join(format!("tg-current-journal-{}", crate::random_hex(16)));
+        let pool = Sandbox::open(config(), &root, "fresh-journals", 1).unwrap();
+        let name = format!("{}{}", pool.prefix, crate::random_hex(16));
+        let current = Record {
+            broker_name: format!("{name}-broker"),
+            name: name.clone(),
+            slot: 0,
+            invocation_id: None,
+        };
+        pool.journal(&current).unwrap();
+        let path = pool.directory.join(format!("{name}.json"));
+        let original = std::fs::read(&path).unwrap();
+        let unsupported = pool.directory.join("unsupported.json");
+        let old = br#"{"name":"old-worker","slot":0}"#;
+        std::fs::write(&unsupported, old).unwrap();
+        assert_eq!(pool.qualify().await.unwrap_err(), "corrupt sandbox journal");
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert_eq!(std::fs::read(unsupported).unwrap(), old);
+        assert!(!pool.available());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn weak_foreign_missing_or_ambiguous_service_properties_refuse_readiness() {
@@ -1121,6 +1304,13 @@ mod tests {
     fn mutable_images_and_invalid_control_paths_are_refused() {
         let mut c = config();
         assert!(c.validate().is_ok());
+        c.jvm_image = Some("eclipse-temurin:21".into());
+        assert!(c.validate().is_err());
+        c.jvm_image = Some(format!(
+            "docker.io/library/eclipse-temurin@sha256:{}",
+            "c".repeat(64)
+        ));
+        assert!(c.validate().is_ok());
         c.python_image = "python:latest".into();
         assert!(c.validate().is_err());
         c = config();
@@ -1135,6 +1325,37 @@ mod tests {
         c = config();
         c.scratch_bytes = 0;
         assert!(c.validate().is_err());
+    }
+    #[test]
+    fn java_admission_requires_qualification_and_its_own_exact_image_pin() {
+        let root = std::env::temp_dir().join(format!("tg-jvm-{}", crate::random_hex(16)));
+        let mut config = config();
+        let digest = format!("sha256:{}", "c".repeat(64));
+        config.jvm_image = Some(format!("docker.io/olo-labs/jvm@{digest}"));
+        let pool = Sandbox::open(config, &root, "jvm-host", 1).unwrap();
+        assert!(!pool.accepts("jvm", Some(&digest)));
+        pool.ready.store(true, Ordering::SeqCst);
+        assert!(pool.accepts("jvm", Some(&digest)));
+        assert!(!pool.accepts("jvm", Some(pool.config.digest())));
+        assert!(!pool.accepts("jvm", None));
+        assert!(!pool.accepts("java", Some(&digest)));
+        let args = pool
+            .worker_args("jvm", "owned", 0, 128 * 1024 * 1024, 1500)
+            .unwrap();
+        for flag in [
+            "--entrypoint=/opt/java/openjdk/bin/java",
+            "--network=none",
+            "--pull=never",
+            "--read-only",
+            "--pids-limit=32",
+            "--memory=134217728",
+        ] {
+            assert!(args.iter().any(|arg| arg == flag), "missing {flag}");
+        }
+        assert_eq!(args.last(), pool.config.jvm_image.as_ref());
+        pool.poisoned.store(true, Ordering::SeqCst);
+        assert!(!pool.accepts("jvm", Some(&digest)));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn creation_has_no_mounts_or_network_and_each_slot_uses_another_uid_range() {
@@ -1229,7 +1450,7 @@ mod tests {
             name: "probe-order-worker".into(),
             slot: 0,
             invocation_id: None,
-            broker_name: Some("probe-order-broker".into()),
+            broker_name: "probe-order-broker".into(),
         };
         pool.journal(&record).unwrap();
         assert!(probe.try_wait().unwrap().is_none());
@@ -1317,6 +1538,7 @@ mod tests {
     #[ignore = "requires the delegated OCI conformance service"]
     async fn restart_reconciles_an_owned_running_container_before_reopening_the_pool() {
         let config = Config {
+            jvm_image: None,
             python_image: std::env::var("TOOLGATE_SANDBOX_IMAGE").expect("pinned image required"),
             broker_image: std::env::var("TOOLGATE_SANDBOX_BROKER_IMAGE")
                 .expect("pinned broker image required"),
@@ -1335,7 +1557,7 @@ mod tests {
                 name: name.clone(),
                 slot: 0,
                 invocation_id: Some("recovery-test".into()),
-                broker_name: Some(format!("{name}-broker")),
+                broker_name: format!("{name}-broker"),
             })
             .unwrap();
         let mut args = first.create_args(&name, 0, 128 * 1024 * 1024, 60_000);

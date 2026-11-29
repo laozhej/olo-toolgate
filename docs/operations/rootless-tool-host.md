@@ -47,6 +47,24 @@ must be available to the unit. A user-manager service may need administrator
 configuration of its parent delegation. Missing controllers refuse startup;
 removing an I/O limit to make startup succeed changes the security boundary.
 
+The managed runtime container is a privileged outer runtime hosting its own
+systemd and a dedicated unprivileged rootless Tool Host service. The outer
+container runtime, its administrator and the host kernel are trusted components;
+worker isolation does not protect against their compromise. It requires actual
+cgroup delegation and local rootless Podman/crun. An outer container health check
+does not establish those capabilities or qualify its deployment.
+
+The Linux foundation producer retains the static Tool Host binary, the exact
+broker OCI archive, JVM archive and a managed runtime candidate using that same
+binary. Runtime image metadata stays `not-qualified` until actual container and
+destination acceptance is executed. The package producer builds all seven Demo 3
+archives with the current product version and one mandatory JVM image pin; it
+does not support native packaging. The rootless JVM gate stages their verified
+JAR bytes and executes one read-only sample per package, including
+`examples.loans/evaluate`. The gate requires actual sample execution witnesses
+and retains the input inventory. This is worker-level SDK evidence, not
+Gateway/MCP operation finalization or release availability.
+
 Prepare the administrator-approved Python image as the service user, with its
 configured `HOME` and `XDG_RUNTIME_DIR`. Resolve and review an immutable reference
 such as `docker.io/library/python@sha256:<manifest digest>`, then explicitly pull
@@ -75,6 +93,81 @@ on an engine operation exceeding its five-second deadline. Qualification must
 run against the actual configured backend.
 
 ## Bind packages and hosts
+
+Java 21 execution uses the paired worker/broker lifecycle, resource controls,
+strict v2 stdio protocol, cancellation and confirmed teardown. Configure
+`sandbox.jvmImage` with a separately reviewed `name@sha256:digest`. Absence disables
+JVM admission. Its runtime declaration requires `runtimeId=jvm`, `language=java`,
+`version=21` and exactly that image's `baseImageDigest`; the tool is one fat JAR.
+The image provides `/opt/java/openjdk/bin/java` and the trusted
+`/opt/toolgate/qualification.jar` from the
+[JVM image recipe](../../apps/tool-host/packaging/jvm/Containerfile).
+Control package deployment accepts this Java 21 declaration only on a registered
+OCI host. A native-only host, another Java version or a runtime/language mismatch
+is rejected. Deployment compatibility does not establish qualified execution;
+the independent executor pin and admission-time route restrictions still apply.
+
+Before readiness or registration, every configured worker image executes its own
+probe with the actual policy. The JVM probe runs Java, tests socket denial and
+reports its live namespace, identity and cgroup limits. The broker remains a
+different image, identity and namespace. Failure in either runtime refuses the
+pool. Java uses serial GC, one active processor, half the memory cap for its heap,
+bounded metadata/code caches and disabled attach and perf-data facilities. The
+cgroup limits total memory, including native VM use. Host Java cannot replace
+this qualification.
+
+The [image preparation helper](../../apps/tool-host/packaging/prepare-images.py)
+runs before startup under the dedicated unprivileged account, with
+`TOOLGATE_TOOL_HOST_CONFIG` naming the private config. It pulls only missing
+immutable Python, broker and configured JVM images and verifies their digests.
+Repeated preparation preserves the store and does not pull present images.
+It prepares dependencies; it does not qualify execution or configure Control's
+independent recovery pins. Finish preparation before starting the host.
+
+Control scope capture additionally requires the operator's exact
+`TOOLGATE_CONTROL_RECOVERY_QUALIFIED_EXECUTORS` device/pool/image entry and the
+existing broker-only permission/profile checks. Configure this after actual
+deployment qualification. Native success, an empty effect manifest and container
+health do not establish complete mediation. Use
+[Control outcome and history](../control-plane/operation-finalization.md) to verify
+`state=SUCCEEDED` and `finalized=true` through Gateway/MCP.
+
+The implementation and image recipe alone do not establish published-artifact
+Demo 3 acceptance. Container deployment, all seven packages and release acceptance
+remain subject to the [remaining delivery criteria](../plans/marketplace-demo3-java.md).
+
+The [managed container recipe](../../apps/tool-host/packaging/runtime-container/Containerfile)
+packages a checksum-verified prebuilt Tool Host, systemd, the system D-Bus and
+rootless Podman. The unprivileged supervisor uses the system bus to verify its
+managed unit properties; a root-only systemd private socket is insufficient.
+It is a qualification candidate, not a published Marketplace startup profile.
+Its dedicated named volume at `/var/lib/toolgate-tool-host` must be private and
+owned by UID/GID 1000 after first initialization. Root-owned nonempty volumes,
+foreign ownership and changed storage backends are refused without rewriting
+their contents. The image provisions 65,536 subordinate IDs; its default four
+paired slots and 256 MiB invocation memory cap can be lowered, and at most 32
+slots fit those IDs. A supplied limits object is preserved and still passes
+the host's platform-ceiling checks.
+
+For container qualification, the outer container needs its own writable cgroup-v2
+namespace with delegated CPU, memory, I/O and PID controllers, `/dev/fuse`, and
+permission for nested user namespaces and rootless UID/GID helpers. The Docker
+test deployment uses `privileged: true`, `cgroup: private`, tmpfs at `/run` and
+`/tmp`, and a dedicated state volume. No host runtime socket or host cgroup bind
+is needed. The privileged container init/runtime and host kernel belong to the
+trusted computing base; worker containment is separately enforced and probed.
+This does not provide compromised-root or compromised-kernel containment.
+
+Supply the private bootstrap config at `/etc/toolgate/tool-host.json`. Initialization
+resolves the backing whole I/O device from the actual state volume, refusing
+unresolved virtual storage unless `sandbox.ioDevice` supplies an independently
+verified override. It fixes the local Podman and service cgroup paths, store/work
+directories and enrolled identity directory inside that volume, and writes the
+effective config under `/run` before systemd starts the unprivileged service.
+The service prepares exact image pins and then runs normal qualification and
+enrollment. It does not add Control recovery pins or approve devices or calls.
+Production Control discovery must remain reachable at its exact canonical HTTPS
+origin, with its reviewed public CA roots available to the service account.
 
 Add this to a Python project's existing `[tool.toolgate]` table:
 
@@ -140,9 +233,11 @@ invocation future and confirms absence before releasing its identity slot.
 Engine commands have five-second timeouts; failed or unconfirmed teardown fences
 the entire pool. Do not describe that failure as successful worker termination.
 
-`workDir/sandbox-spool` records both container names before either is created. Older
-single-container records are reconciled as legacy worker cleanup; they do not
-supply separated-broker qualification. A restart
+`workDir/sandbox-spool` requires both current worker and broker names before
+either container is created. Single-container, null-broker and unknown-field
+records are unsupported and refuse startup without conversion or deletion. All
+records are validated before service checks or cleanup, so an unsupported record
+preserves the entire recovery set. A restart
 reconciles those names before registration. Corrupt or foreign records refuse
 startup. Preserve the directory alongside the admission spool and result outbox;
 deleting a record is not evidence that a worker or effect was absent. Result
@@ -162,11 +257,30 @@ python tools/security/sandbox.py --service-user <test-user> \
 
 An ordinary user can omit `--service-user` if their user manager delegates all
 required controllers. No runtime or controller absence is skipped by this gate.
-The foundation Rust job executes it on a real delegated service. Its log and JSON
+The foundation Rust job imports the source-verified JVM OCI artifact into its
+local rootless store, verifies that its manifest digest is unchanged, and supplies
+that exact pin to the Java and Python gate on a delegated Linux service. Its log and JSON
 report are under `build/security/sandbox/`, with the image pin, source digest,
 revision and executed test names. Standard Rust tests list the privileged-host
 cases as explicitly ignored; their passing status comes only from this separate
 mandatory gate.
+
+For the Java component vectors, add `--jvm-image <prepared-jvm@sha256:digest>`.
+This also executes a real Java worker through success, denied socket/broker
+access, worker failure, deadline, cancellation and paired cleanup. The optional
+`--jvm-samples /absolute/path/samples.json` supplies an array of producing-gate
+records with `artifact` (an absolute fat-JAR path), `artifactDigest` (tagged
+SHA-256), `toolId` and `arguments`. The gate verifies each JAR digest and runs it;
+it never substitutes expected fixture output. Artifacts are staged under the
+service account, matching the real content store's ownership rather than a
+foreign mount's UID/GID. The sample inventory digest is retained in the report.
+These component calls do not establish Gateway authorization or finalized Control
+outcomes, and cannot complete Marketplace published-artifact acceptance.
+
+For a separate build-cache location, `broker_image.py --target-dir /absolute/path`
+selects the owned static build directory, and `sandbox.py --broker-binary
+/absolute/path/to/olo-toolgate-tool-host` binds the resulting binary to its
+current-source image evidence. Missing or stale evidence remains a refusal.
 
 This tier shares the host kernel and trusts the supervisor/broker and container
 runtime. The broker's existing destination checks remain the egress boundary;
@@ -298,3 +412,30 @@ membership, source/images, 25 ms polling and monotonic observed times. Local
 assertion ceilings are 5 s for pair termination and 25 s for restart recovery,
 including controller command latency. They do not accept production SLOs or
 broader original security catalogs.
+
+## Live qualification evidence
+
+The managed container uses a pinned Ubuntu 24.04 base with distribution updates
+applied during the build. Its locked service account has UID/GID 1000, no
+supplementary groups, and explicit 65,536-entry subordinate UID/GID ranges.
+Image construction checks those identities and verifies the systemd unit.
+These packaging checks do not replace live rootless worker/broker qualification
+on the destination kernel. The producing gate scans the complete image for
+HIGH/CRITICAL findings without suppressions before it can be published.
+
+The managed service retains a private append-only `work/qualifications/` report
+only after both configured runtimes have passed actual worker/broker probes and
+confirmed paired cleanup. Failure to retain evidence prevents readiness. Reports
+bind the live supervisor PID and process start ticks, executable hash, host/tenant,
+exact sandbox configuration, capacity and both immutable image references.
+`qualification_status.py`, invoked by `enrollment-status.py` as the service user,
+requires exactly one matching report and the active delegated systemd kill boundary.
+Historical reports are preserved; stale reports cannot qualify a new process.
+This is local operator evidence inside the trusted managed host, not remote
+attestation, execution authority or permission to replay uncertain operations.
+
+Quickstart external custody disables both embedded native executors. Its exported
+bootstrap directory contains public configuration and verification certificates
+only. The managed runtime owns a separate key and execution journal. Public
+bootstrap export or package import cannot substitute for successful deployment
+probes and current Control authorization.

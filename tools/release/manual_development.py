@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 from publication import public_asset
 from tools.release.bundle import checksum_assets
 from tools.release import development_source, github_release, images as image_publication
+from tools.ci import starter_jvm_image
 
 HELM_IMAGE = 'alpine/helm:3.17.3'
 IMAGES = {name: 'olo-toolgate-'+name for name in ('control', 'gateway', 'quickstart', 'device')}
@@ -66,9 +67,19 @@ def startup_gate(image, timeout=180):
         subprocess.run(['docker', 'rm', '-f', container], cwd=ROOT, capture_output=True)
 
 
+def prepare_starter_worker():
+    """Retain the exact candidate bytes whose verified manifest packages will pin."""
+    directory = OUTPUT/'starter-jvm'
+    selected = starter_jvm_image.build(directory)
+    shutil.copyfile(directory/starter_jvm_image.ARCHIVE, ASSETS/starter_jvm_image.ARCHIVE)
+    shutil.copyfile(directory/'image.json', ASSETS/'starter-jvm-image.json')
+    os.environ['TOOLGATE_JVM_IMAGE_DIGEST'] = selected
+
+
 def build():
     ASSETS.mkdir(parents=True, exist_ok=True)
     info = metadata()
+    prepare_starter_worker()
     version = info['binaryVersion']
     common = ['--build-arg', 'VERSION='+version, '--build-arg', 'REVISION='+info['commit'],
               '--build-arg', 'BUILD_NUMBER='+os.environ['GITHUB_RUN_NUMBER']+' ('+info['commit'][:7]+')']
@@ -120,6 +131,8 @@ def build():
     for group in ('java-tools','mocked-tools'):
         run(wrapper,'--no-daemon','-p',str(ROOT/'examples'/group),
             '-PtoolgateSdkRepo='+str(ROOT/'build/sdk-repo'),'clean','toolgatePackage')
+    run(wrapper,'--no-daemon','-p',str(ROOT/'bot/tools'),
+        '-PtoolgateSdkRepo='+str(ROOT/'build/sdk-repo'),'clean','toolgatePackage')
     run(sys.executable,'core-mcp/build.py','--cli','target/debug/toolgate','--without-tests')
     run(sys.executable,'tools/release/tool_packages.py','--output',str(ASSETS),
         '--version',version,'--commit',info['commit'])
@@ -148,7 +161,7 @@ def publish():
     images = image_publication.publish(run, repo, info['commit'], namespace,
         {component:(name+':manual-development',name) for component,name in IMAGES.items()},
         info['dockerTag'], source_branch=info['sourceBranch'],
-        branch_alias='dev-'+info['branchKey'])
+        branch_alias='dev-'+info['branchAlias'])
     owner = repo.split('/')[0].lower()
     run('docker', 'run', '--rm', '--env', 'GH_TOKEN', '--env', 'GITHUB_ACTOR',
         '--env', 'HELM_OWNER='+owner, '--env', 'HELM_VERSION='+info['libraryVersion'],
@@ -172,6 +185,8 @@ def publish():
         'Source branch: `'+info['sourceBranch']+'`.\n\n'
         'No CI verification, tests, scans or smoke tests were run; the Quickstart image only had to start and become ready. '
         'Maven registry publication is disabled.\n\n'
+        'Starter packages pin the attached JVM worker OCI candidate. Its metadata is not-qualified; '
+        'this release does not establish managed runtime, worker/broker publication or execution acceptance.\n\n'
         'Library version: `'+info['libraryVersion']+'`. Container digests and checksums are attached.\n\n'
         +(ASSETS/'RELEASE-NOTES.md').read_text(encoding='utf-8'), encoding='utf-8')
     github_release.publish(run, repo, info['releaseTag'], info['commit'], ASSETS,
@@ -191,8 +206,11 @@ def npm_version_id(owner, version):
 
 
 def publish_typescript():
-    info = json.loads((ASSETS/'development-release.json').read_text(encoding='utf-8'))
+    published = json.loads((ASSETS/'development-release.json').read_text(encoding='utf-8'))
+    info = development_source.load()
     development_source.verify(info)
+    if any(published.get(key) != info[key] for key in ('version','commit','sourceBranch','runId','runAttempt')):
+        raise ValueError('Prepared TypeScript release differs from the immutable source selection')
     package = ASSETS/('olo-labs-toolgate-contracts-'+info['version']+'.tgz')
     with tarfile.open(package, 'r:gz') as archive:
         manifest = archive.extractfile('package/package.json')
@@ -209,7 +227,7 @@ def publish_typescript():
     run('npm', 'publish', str(package), '--registry', 'https://npm.pkg.github.com',
         '--tag', tag, '--ignore-scripts')
     if image_publication.current_head(run, os.environ['GITHUB_REPOSITORY'], info['sourceBranch'], info['commit']):
-        for alias in ['dev-'+info['branchKey']]+(['dev'] if info['sourceBranch'] == 'main' else []):
+        for alias in ['dev-'+info['branchAlias']]+(['dev'] if info['sourceBranch'] == 'main' else []):
             run('npm', 'dist-tag', 'add', '@olo-labs/toolgate-contracts@'+info['version'], alias,
                 '--registry', 'https://npm.pkg.github.com')
 
