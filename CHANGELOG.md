@@ -2,6 +2,41 @@
 
 ## 1.0.0-dev.1
 
+- Reduce Maven Central traffic through sequential Java dependency work, an
+  initial declared-classpath preparation pass and verified cache checkpoints.
+  Reuse built Core MCP packages in native runtime tests and apply bounded 429
+  backoff while preserving compiler/test failures and all qualification gates.
+
+- Retain compiled production profiles, binaries, packages and smoke fixtures
+  through explicit build, package and verification stages. Reuse exact image
+  archives for every runtime gate and publication; reject missing artifacts
+  instead of rebuilding during verification. Qualify development chart registry
+  settings before publication. Use supported Compose run options and remove
+  the LangChain agent's build configuration during verification.
+
+- Keep the published-contract application dependency lock aligned with the
+  current Quarkus platform. Compare Builder package bytes against the matching
+  isolated SDK distribution rather than Control's framework dependency closure.
+
+- Bound unverified Tool Host refusal metadata by the existing 32 KiB permit
+  limit before base64 decoding or JSON parsing, preserving in-budget correlation
+  and signature/current-authority checks before admission.
+- Decode captured verification output as UTF-8 so Windows security scans can
+  read dependency metadata containing non-ASCII author names and diagnostics.
+  Read published Maven POM HTTPS namespaces without waiving license evidence.
+
+- Patch the maintained TypeScript SDK lock to cross-spawn 7.1.2 for
+  CVE-2026-137199 and run real Windows batch argument regression tests in CI.
+- Upgrade the aligned Quarkus platform to 4.0.1 with OpenTelemetry 1.67.0 for
+  CVE-2026-118259; preserve trace propagation and release bounded SSE capacity
+  when disconnected clients fail to close. Set an explicit TLS 1.2 minimum in
+  the workflow demo provider and HTTPS test fixtures.
+
+- Harden the local WorkflowStack console proxy's request framing, loopback-origin
+  and response-header validation. Keep operator cookies out of forwarded requests
+  regardless of header casing while preserving Control authentication and cookies.
+  Reject partial or ambiguous mutations before dispatch and never retry a failed send.
+
 - Apply administrator-mounted current tool execution and release trust before
   regular device startup through either Gateway connection path. Reject
   ambiguous configuration and unsupported unpaired Tool Host journals while

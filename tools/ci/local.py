@@ -60,6 +60,7 @@ POLICY = {
     'images.langchain': 'artifacts',
     'images.langgraph-runtime': 'artifacts',
     'images.build': 'artifacts',
+    'images.package': 'artifacts',
     'images.verify': 'artifacts',
     'gateway.container-and-replicas': 'legacy',
     'policy.enterprise-access': 'legacy',
@@ -216,6 +217,19 @@ def inventory(workflows):
 
 def replay_body(key, document, job):
     body = copy.deepcopy(job)
+    # Hosted download caches are an optimization, not a local scan prerequisite.
+    # Strip only these exact reviewed steps; altered/new steps still need review.
+    if key == 'foundation.scans':
+        restore = dict(name='Restore Java dependency downloads', id='java-downloads',
+                       **{'uses': './.github/actions/java-dependency-cache',
+                          'with': dict(scope='foundation-scans', seed='true', enabled='${{ !inputs.development_source }}',
+                                       **{'seed-artifact': 'java-downloads-core-mcp'})})
+        save = dict(name='Save Java dependency downloads',
+                    **{'continue-on-error': True,
+                       'if': "${{ always() && !cancelled() && !inputs.development_source && (inputs.source_sha == '' || inputs.source_sha == github.sha) && steps.java-downloads.outputs.key != '' }}",
+                       'uses': './.github/actions/java-dependency-cache',
+                       'with': dict(scope='foundation-scans', mode='save', key='${{ steps.java-downloads.outputs.key }}')})
+        body['steps'] = [step for step in body.get('steps', []) if step not in (restore, save)]
     # Hosted release builds read their immutable preparation record. Local job
     # replay derives versions solely from the checkout, without a GitHub token.
     for step in body.get('steps', []):

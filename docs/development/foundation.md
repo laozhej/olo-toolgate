@@ -47,8 +47,9 @@ keep only the existing smaller checks. See the
 The workspace includes working Gateway, Control, Quickstart, console, client and
 Java Tool SDK implementations. The Marketplace lives in a separate private
 repository and is hosted at [olo-labs.org](https://olo-labs.org).
-`make dev` remains a scaffold. Use the [development guide](README.md) for current
-startup commands. `make check` is implemented and never silently skips a gate.
+`make dev` builds and starts the contributor stack; the dev container runs it
+automatically. Use the [development guide](README.md) for setup and daily commands.
+`make check` never silently skips a gate.
 
 Install Java 21, Python 3.12+, Node 22, PHP 8.2+, Rust (the repository pins a stable
 toolchain with fmt/clippy), Helm 3.17.3 and GNU Make. Gradle bootstraps its pinned,
@@ -239,6 +240,20 @@ tracked working file and untracked non-ignored source. This avoids slow Windows
 bind-mount traversal and concurrent drift-test file locks while retaining all
 release sources and dependency lockfiles. Ignored caches/build outputs are
 covered by resolved dependency and production-image inventories.
+
+The shared check runner decodes captured tool JSON and diagnostics as UTF-8,
+including Cargo dependency author/license metadata. Windows code pages must not
+change the dependency inventory or discard failure diagnostics.
+The Maven license reader recognizes published POM 4.0.0 HTTP and HTTPS namespaces,
+including parent declarations. It retains upstream license choices and rejects
+unknown namespaces, missing evidence and unreviewed license expressions.
+
+The Core MCP SDK worker check uses the shared bounded Gradle metadata-recovery
+runner. Missing-plugin recovery requires independent confirmation that the
+requested version is published. Every attempt is retained, and compiler or test
+failures are never retried.
+CI uploads its resolution logs as `foundation-core-mcp-resolution` even when the
+job fails; the worker's package equality, deadline and cleanup checks still run.
 
 ## Early release metadata gate
 
