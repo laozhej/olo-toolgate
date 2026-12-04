@@ -1,8 +1,11 @@
 # Contributing to OLO ToolGate
 
-Start with the [development guide](docs/development/README.md), the
-[component map](docs/architecture/component-map.md), and your component's README.
-You do not need to understand the entire platform to fix one issue.
+New here? Start with [one small contribution](docs/contributors/good-first-contributions.md).
+Choose documentation, a Python tool, a Java tool or a text-only bot and follow
+the fork-to-PR walkthrough. You do not need to understand the entire platform
+to fix one issue. For component work, continue with the
+[development guide](docs/development/README.md),
+[component map](docs/architecture/component-map.md), and component README.
 
 ## Set up and choose work
 
@@ -11,8 +14,10 @@ git clone https://github.com/olo-labs/olo-toolgate.git
 cd olo-toolgate
 ```
 
-Follow the [implemented setup and verification commands](docs/development/README.md).
-`make dev` is still a scaffold; it does not start the application.
+Choose the [dev container or native setup](docs/development/README.md) and follow
+the verification commands there.
+The dev container starts the local source-built stack automatically. On a native
+setup, `make dev` starts it; `make stop` retains its data.
 Use [good first contributions](docs/contributors/good-first-contributions.md)
 or open GitHub issues to choose a focused task.
 Discuss large changes in an issue before implementation.
